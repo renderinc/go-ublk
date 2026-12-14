@@ -841,3 +841,51 @@ func TestZeroCopySelectiveRoundTrip(t *testing.T) {
 		t.Error("read payload mismatch")
 	}
 }
+
+// Hold more asynchronous reads than the idle buffer limit, then reuse the
+// tags with smaller reads. Each handler must see a fresh, isolated payload.
+func TestZeroCopySelectiveAsyncReads(t *testing.T) {
+	const depth = 6
+	f, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	k := newFakeKernel(t, depth, testBufSize)
+	k.ufile = int(f.Fd())
+	pending := make(chan *Request, depth)
+	h := new(selectiveCopy)
+	h.Handler = HandlerFunc(func(r *Request) { pending <- r })
+	startRoutedEngine(t, k, true, h)
+	for round, size := range []int{4096, 512, 8192} {
+		var pendingRead [depth]*Request
+		for tag := range depth {
+			k.inject(tag, fkReq{op: uapi.UBLK_IO_OP_READ, nr: uint32(size / 512), id: round*depth + tag + 1})
+		}
+		for range depth {
+			select {
+			case r := <-pending:
+				if cap(r.Data) != size || !bytes.Equal(r.Data, make([]byte, size)) {
+					t.Errorf("tag %d: expected a clean %d-byte payload", r.Tag, size)
+				}
+				r.Data[0] = byte(r.Tag + 1)
+				pendingRead[r.Tag] = r
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for concurrent reads")
+			}
+		}
+		for _, r := range pendingRead {
+			r.Complete(nil)
+		}
+		k.waitCommits((round+1)*depth, 5*time.Second)
+		for tag := range depth {
+			got := make([]byte, size)
+			if _, err := f.ReadAt(got, userCopyPos(0, uint16(tag), 0)); err != nil {
+				t.Fatal(err)
+			}
+			if got[0] != byte(tag+1) || !bytes.Equal(got[1:], make([]byte, size-1)) {
+				t.Errorf("tag %d: unexpected read payload", tag)
+			}
+		}
+	}
+}

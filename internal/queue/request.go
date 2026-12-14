@@ -131,6 +131,8 @@ type Request struct {
 	next       *Request
 	generation uint64 // batch ledger generation; never inferred from a reused pointer
 
+	copyBuffer []byte // private backing storage for a selective copy
+
 	zcDone        int64
 	zcLength      int64
 	zcManual      bool // zero copy: we registered the request's buffer and must unregister it

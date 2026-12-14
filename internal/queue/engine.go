@@ -172,6 +172,9 @@ type engine struct {
 	autoInline bool          // sampled handler declaration; excludes user copy
 	crowded    bool          // current CQE batch contains multiple ready requests
 	cqeBatch   []uring.CQE   // adaptive CQE snapshot, allocated once per engine
+
+	// Only the engine thread takes and returns idle selective-copy buffers.
+	copyBuffers [][]byte
 }
 
 func newEngine(cfg engineConfig) *engine {
@@ -183,6 +186,9 @@ func newEngine(cfg engineConfig) *engine {
 		live:   n,
 		wakeFd: -1,
 		done:   make(chan struct{}),
+	}
+	if cfg.zeroCopy != nil && cfg.userCopy {
+		e.copyBuffers = make([][]byte, 0, min(n, 4))
 	}
 	for i := range e.reqs {
 		e.reqs[i].e = e
@@ -790,6 +796,11 @@ func (e *engine) dispatchValidated(i int, r *Request, d uapi.UblksrvIODesc, inli
 	if e.cfg.zeroCopy != nil {
 		if e.cfg.userCopy && (r.Op == OpRead || r.Op == OpWrite) {
 			if h, ok := e.cfg.handler.(SelectiveCopyHandler); ok && h.UseUserCopy(r.Op, r.Offset, r.Length) {
+				if n := len(e.copyBuffers); n > 0 {
+					r.copyBuffer = e.copyBuffers[n-1]
+					e.copyBuffers[n-1] = nil
+					e.copyBuffers = e.copyBuffers[:n-1]
+				}
 				r.state.Store(reqAsync)
 				go e.call(r)
 				return
@@ -866,9 +877,14 @@ func (e *engine) call(r *Request) {
 			_ = (RequestHandle{r: r, generation: generation}).Complete(syscall.EIO)
 		}
 	}()
-	// Allocate selective payloads off the queue thread, only while in flight.
+	// Grow on the worker and hide unused capacity from the handler.
 	if e.cfg.zeroCopy != nil && e.cfg.userCopy {
-		r.Data = make([]byte, r.Length)
+		if int64(len(r.copyBuffer)) < r.Length {
+			r.copyBuffer = make([]byte, r.Length)
+		} else {
+			clear(r.copyBuffer[:r.Length])
+		}
+		r.Data = r.copyBuffer[:r.Length:r.Length]
 	}
 	if e.cfg.userCopy && r.Data != nil && r.Flags&FlagSharedMemory == 0 && (r.Op == OpWrite || r.Op == OpZoneAppend) {
 		if err := e.copyIn(r); err != nil {
@@ -998,6 +1014,13 @@ func (e *engine) drainCompletions() {
 // commit sends a finished request's result and re-arms the tag's fetch with
 // one COMMIT_AND_FETCH_REQ. Engine thread only.
 func (e *engine) commit(r *Request) {
+	// Read copy-out has finished, including for asynchronous handlers.
+	if r.copyBuffer != nil {
+		if len(e.copyBuffers) < cap(e.copyBuffers) {
+			e.copyBuffers = append(e.copyBuffers, r.copyBuffer)
+		}
+		r.copyBuffer = nil
+	}
 	if e.cfg.batch {
 		// Sent with the round's other completions by flushBatchCommits. The
 		// handler is done with it; the tag returns to the kernel once the
